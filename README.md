@@ -4,7 +4,7 @@ The phones talk to this server and the server talks to MongoDB. The MongoDB pass
 
 | Collection | Contents |
 |---|---|
-| `users` | Owner and employees (scrypt password hashes) |
+| `users` | Owner and employees (a hash of the phone each login belongs to, and of the owner's password) |
 | `ledgers` | One cash book per person |
 | `entries` | Every purchase, expense, collection, handover and correction. Never edited or deleted |
 | `market` | Every version of shared shops, products, trips, orders and stock |
@@ -23,9 +23,10 @@ purchase records, including purchase costs, are visible to everyone who can sign
    npm install
    OWNER_PASSWORD='choose-a-password' node --env-file=.env src/create-owner.js "Owner name" username
    ```
-   Running it again changes the owner's password.
+   Nobody types a password to sign in: the first phone to use a username within 7 days keeps it. The owner's
+   password is for signing in without that phone. Running the command again resets both.
 3. **Host it** anywhere that runs Node 20 or the Dockerfile with HTTPS. It runs on Render's free plan from the
-   private GitHub repository `marketbook-server`, which holds a copy of this folder. Settings: Docker runtime,
+   public GitHub repository `marketbook-server`, which holds a copy of this folder. Settings: Docker runtime,
    health check `/health`, and the environment variables `MONGODB_URI`, `MONGODB_DB` and
    `CLIENT_IP_HEADER=CF-Connecting-IP`. The free server sleeps after 15 idle minutes and takes about a minute to wake.
    `https://YOUR-APP.onrender.com/health` should show `{"ok":true}`.

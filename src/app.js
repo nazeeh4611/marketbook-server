@@ -5,6 +5,8 @@ import { inOrder } from './db.js'
 import { checkPassword, hashPassword } from './passwords.js'
 
 const SESSION_MS = 90 * 24 * 3600_000
+/** How long a new or re-allowed login waits for the first phone that uses it. */
+export const CLAIM_MS = 7 * 24 * 3600_000
 const FAILURE_WINDOW_MS = 15 * 60_000
 const MAX_AMOUNT = 1_000_000_000_000
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -77,9 +79,26 @@ export function createApp({ client, db, trustProxy = 0, clientIpHeader }) {
 
   // ---------------------------------------------------------------- sign in
 
+  /**
+   * People sign in with only their username. A login belongs to the first phone that uses it, and any other
+   * phone is refused until the owner allows one. The old phone is then signed out.
+   */
+  const claim = async (username, device) => {
+    const key = digest(device), before = await users.findOneAndUpdate(
+      { username, active: true, $or: [{ device: key }, { open_until: { $gt: new Date() } }] },
+      { $set: { device: key }, $unset: { open_until: '' } }, { returnDocument: 'before' })
+    if (before && before.device !== key) await sessions.deleteMany({ user: before._id })
+    return before
+  }
+  /** The password, which only the owner has, also works on phones the login does not belong to. */
+  const withPassword = async (username, password) => {
+    const user = await users.findOne({ username })
+    return await checkPassword(password, user?.password ?? await dummyHash) && user?.active ? user : null
+  }
+
   app.post('/auth/login', async (req, res) => {
-    const { username, password } = req.body ?? {}
-    need(isText(username, 100) && isText(password, 200), 400, 'invalid_request')
+    const { username, password, device } = req.body ?? {}
+    need(isText(username, 100) && (password === undefined ? isText(device, 100) && device.length >= 16 : isText(password, 200)), 400, 'invalid_request')
     const name = username.trim().toLowerCase()
     // A tight limit per phone, and a wider one per account for guesses spread over many addresses.
     const address = (clientIpHeader && req.get(clientIpHeader)) || req.ip
@@ -87,12 +106,11 @@ export function createApp({ client, db, trustProxy = 0, clientIpHeader }) {
     const counts = await failures.find({ _id: { $in: limits.map(([key]) => key) }, expires: { $gt: new Date() } }).toArray()
     need(limits.every(([key, max]) => (counts.find((c) => c._id === key)?.count ?? 0) < max), 429, 'too_many_attempts')
 
-    const user = await users.findOne({ username: name })
-    const ok = await checkPassword(password, user?.password ?? await dummyHash)
-    if (!user || !ok || !user.active) {
+    const user = password === undefined ? await claim(name, device) : await withPassword(name, password)
+    if (!user) {
       const expires = new Date(Date.now() + FAILURE_WINDOW_MS)
       for (const [key] of limits) await failures.updateOne({ _id: key }, { $inc: { count: 1 }, $set: { expires } }, { upsert: true })
-      throw new HttpError(401, 'invalid_credentials')
+      throw new HttpError(401, password === undefined ? 'phone_not_allowed' : 'invalid_credentials')
     }
     await failures.deleteOne({ _id: limits[0][0] })
     const token = randomBytes(32).toString('base64url')
@@ -121,13 +139,12 @@ export function createApp({ client, db, trustProxy = 0, clientIpHeader }) {
   })
 
   app.post('/team', signedIn, ownerOnly, async (req, res) => {
-    const { name, username, password } = req.body ?? {}
+    const { name, username } = req.body ?? {}
     need(isText(name, 80) && name.trim(), 400, 'invalid_name')
     need(isText(username, 100) && /^[^\s|]{3,}$/.test(username.trim()), 400, 'invalid_username')
-    need(isText(password, 200) && password.length >= 8, 400, 'weak_password')
     const user = {
       _id: randomUUID(), name: name.trim(), username: username.trim().toLowerCase(), role: 'employee', active: true,
-      password: await hashPassword(password), created: new Date(),
+      open_until: new Date(Date.now() + CLAIM_MS), created: new Date(),
     }
     try { await users.insertOne(user) } catch (e) {
       if (e.code === 11000) throw new HttpError(409, 'username_taken')
@@ -137,7 +154,7 @@ export function createApp({ client, db, trustProxy = 0, clientIpHeader }) {
   })
 
   app.post('/team/:id', signedIn, ownerOnly, async (req, res) => {
-    const { active, password } = req.body ?? {}
+    const { active, allow_phone: allowPhone } = req.body ?? {}
     const user = await users.findOne({ _id: req.params.id })
     need(user, 404, 'not_found')
     const set = {}
@@ -146,14 +163,10 @@ export function createApp({ client, db, trustProxy = 0, clientIpHeader }) {
       need(user.role !== 'owner', 400, 'owner_must_stay_active')
       set.active = active
     }
-    if (password !== undefined) {
-      need(isText(password, 200) && password.length >= 8, 400, 'weak_password')
-      set.password = await hashPassword(password)
-    }
+    if (allowPhone === true) set.open_until = new Date(Date.now() + CLAIM_MS)
     need(Object.keys(set).length, 400, 'invalid_request')
     await users.updateOne({ _id: user._id }, { $set: set })
-    // A new password or a blocked account signs that person out on every phone, but not the owner making the change.
-    await sessions.deleteMany({ user: user._id, _id: { $ne: digest(req.token) } })
+    if (set.active === false) await sessions.deleteMany({ user: user._id })
     res.json({ ok: true })
   })
 

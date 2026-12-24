@@ -17,14 +17,16 @@ async function call(method, path, body, token) {
   })
   return { status: res.status, body: await res.json() }
 }
-const login = async (username, password = 'password123') => (await call('POST', '/auth/login', { username, password })).body.token
+const phone = (username) => `phone-of-${username}-0001`
+const claim = (username, device = phone(username)) => call('POST', '/auth/login', { username, device })
+const login = async (username) => (await claim(username)).body.token
 const entry = (ledger, type, amount, extra = {}) => ({
   id: randomUUID(), ledger_id: ledger, entry_type: type, amount_minor: amount,
   direction: ['OPENING_BALANCE', 'COLLECTED_MONEY'].includes(type) ? 'IN' : 'OUT',
   party: null, description: null, category: null, effective_at_ms: 1, created_at_ms: 1, reverses_id: null, replaces_id: null, device_id: 'd', ...extra,
 })
 async function employee(name) {
-  const made = await call('POST', '/team', { name, username: name, password: 'password123' }, owner)
+  const made = await call('POST', '/team', { name, username: name }, owner)
   assert.equal(made.status, 201)
   const token = await login(name), ledger = randomUUID()
   assert.equal((await call('PUT', '/ledger', { id: ledger, name: 'Amren', currency: 'AED', created_at_ms: 1 }, token)).status, 200)
@@ -35,7 +37,7 @@ const statuses = (r) => r.body.map((a) => a.status)
 
 before(async () => {
   ctx = await connect(uri, `marketbook_test_${randomUUID().slice(0, 8)}`)
-  await ctx.db.collection('users').insertOne({ _id: randomUUID(), name: 'Owner', username: 'owner', role: 'owner', active: true, password: await hashPassword('password123') })
+  await ctx.db.collection('users').insertOne({ _id: randomUUID(), name: 'Owner', username: 'owner', role: 'owner', active: true, password: await hashPassword('password123'), open_until: new Date(Date.now() + 60_000) })
   server = createApp(ctx).listen(0, '127.0.0.1')
   await new Promise((r) => server.once('listening', r))
   base = `http://127.0.0.1:${server.address().port}`
@@ -48,6 +50,34 @@ test('requires sign in and rejects wrong passwords', async () => {
   assert.equal((await call('GET', '/entries', null, 'nope')).status, 401)
   assert.equal((await call('POST', '/auth/login', { username: 'owner', password: 'wrong' })).status, 401)
   assert.equal((await call('POST', '/auth/login', { username: { $ne: null }, password: 'x' })).status, 400)
+})
+
+test('a login belongs to the first phone that uses it', async () => {
+  const p = await employee('dina')
+  assert.equal((await claim('dina')).status, 200)
+  for (const who of ['dina', 'owner', 'nobody']) {
+    const r = await claim(who, 'a-strangers-phone-1')
+    assert.deepEqual([r.status, r.body.error], [401, 'phone_not_allowed'])
+  }
+  assert.equal((await call('POST', '/auth/login', { username: 'dina' })).status, 400)
+  assert.equal((await call('POST', '/auth/login', { username: 'dina', device: { $gt: '' } })).status, 400)
+  assert.equal((await call('POST', '/auth/login', { username: 'dina', password: '' })).status, 401)
+  // Only the owner can allow another phone. The old one is signed out when the new one signs in.
+  assert.equal((await call('POST', `/team/${p.id}`, { allow_phone: true }, p.token)).status, 403)
+  assert.equal((await call('POST', `/team/${p.id}`, { allow_phone: true }, owner)).status, 200)
+  assert.equal((await call('GET', '/entries', null, p.token)).status, 200)
+  const moved = await claim('dina', 'dinas-new-phone-001')
+  assert.equal(moved.body.ledger.id, p.ledger)
+  assert.equal((await call('GET', '/entries', null, p.token)).status, 401)
+  assert.equal((await claim('dina')).status, 401)
+  // Two phones racing for the same login: one wins.
+  await call('POST', '/team', { name: 'race', username: 'race' }, owner)
+  const race = await Promise.all([1, 2, 3].map((i) => claim('race', `racing-phone-number-${i}`)))
+  assert.equal(race.filter((r) => r.status === 200).length, 1)
+  await ctx.db.collection('users').updateOne({ username: 'race' }, { $set: { open_until: new Date(1) } })
+  assert.equal((await claim('race', 'racing-phone-number-9')).status, 401)
+  assert.equal((await call('POST', '/auth/login', { username: 'owner', password: 'password123' })).status, 200)
+  assert.equal((await call('GET', '/team', null, owner)).status, 200)
 })
 
 test('limits password guessing', async () => {
@@ -64,7 +94,7 @@ test('owner sees everyone, employees see only themselves', async () => {
   const all = await seen(owner)
   assert.ok(all.has(a.ledger) && all.has(b.ledger))
   assert.equal((await call('GET', '/team', null, a.token)).status, 403)
-  assert.equal((await call('POST', '/team', { name: 'x', username: 'xxx', password: 'password123' }, a.token)).status, 403)
+  assert.equal((await call('POST', '/team', { name: 'x', username: 'xxx' }, a.token)).status, 403)
   assert.equal((await call('POST', '/entries', { ledger_id: b.ledger, entries: [] }, a.token)).status, 403)
   assert.equal((await call('PUT', '/ledger', { id: b.ledger, name: 'x', currency: 'AED', created_at_ms: 1 }, a.token)).status, 403)
   assert.equal((await call('PUT', '/ledger', { id: randomUUID(), name: 'x', currency: 'AED', created_at_ms: 1 }, a.token)).status, 409)
